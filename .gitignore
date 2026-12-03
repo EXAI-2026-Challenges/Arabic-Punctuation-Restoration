@@ -1,0 +1,9 @@
+# competition data and training outputs stay out of git (rules: data stays inside the team)
+*.csv
+*.zip
+data/
+runs/
+submissions/
+__pycache__/
+*.pt
+*.npz

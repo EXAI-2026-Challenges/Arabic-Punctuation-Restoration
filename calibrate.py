@@ -20,12 +20,18 @@ from common import IGNORE, LABELS, SCORED, L2I, counts, f1, score
 GRID = np.round(np.arange(-3.0, 5.01, 0.1), 2)
 
 
-def load(paths):
+def load(paths, weights=None):
     zs = [np.load(p) for p in paths]
     for z in zs[1:]:
         assert (z["ids"] == zs[0]["ids"]).all(), "dev splits differ between models; ensembling needs the same dev"
-    lp = np.mean([z["logp"] for z in zs], 0)            # average of log-probs (geometric-mean ensemble)
-    return zs[0]["ids"], zs[0]["lengths"], lp, zs[0]["y"]
+    if weights is None:
+        w = np.ones(len(zs), dtype=np.float64) / len(zs)
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+        assert len(w) == len(zs) and (w >= 0).all() and w.sum() > 0, "invalid ensemble weights"
+        w = w / w.sum()
+    lp = sum(wi * z["logp"] for wi, z in zip(w, zs))    # weighted average of log-probs (geometric-mean ensemble)
+    return zs[0]["ids"], zs[0]["lengths"], lp, zs[0]["y"], w.tolist()
 
 
 def tune(lp, y, rounds=3):
@@ -108,13 +114,14 @@ def confusion(y, pred):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--logits", nargs="+", required=True)
+    ap.add_argument("--weights", nargs="+", type=float, default=None, help="optional ensemble weights per logits file")
     ap.add_argument("--ceiling", default=None)
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--compare", nargs="+", default=None, help="baseline dev_logits to compare against (paired bootstrap)")
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
 
-    ids, lengths, lp, y = load(a.logits)
+    ids, lengths, lp, y, w = load(a.logits, a.weights)
     m0, per0 = score(y, lp.argmax(1))
     b, m_in = tune(lp, y)
     pred = (lp + b).argmax(1)
@@ -158,7 +165,7 @@ def main():
              "trust the cross-fitted score over the in-sample one.")
     cmp = None
     if a.compare:
-        ids_b, len_b, lp_b, y_b = load(a.compare)
+        ids_b, len_b, lp_b, y_b, _ = load(a.compare)
         assert (ids_b == ids).all() and (y_b == y).all(), "baseline was scored on a different dev split"
         m_b, _, pred_b = crossfit(lp_b, y, lengths)
         mean, lo, hi, pwin = bootstrap_diff(y, pred_cf, pred_b, lengths)
@@ -178,7 +185,7 @@ def main():
         f.write(report)
     pred_rate = {c: float((pred[y != IGNORE] == L2I[c]).mean()) for c in SCORED}
     with open(os.path.join(a.out_dir, "biases.json"), "w") as f:
-        json.dump({"bias": b.tolist(), "labels": LABELS, "dev_pred_rate": pred_rate, "dev_macro_crossfit": m_cf,
+        json.dump({"bias": b.tolist(), "labels": LABELS, "weights": w, "dev_pred_rate": pred_rate, "dev_macro_crossfit": m_cf,
                    "dev_macro_insample": m_in, "dev_macro_argmax": m0, "logits": a.logits, "lipton": lip,
                    "per_class_crossfit": per_cf, "compare": cmp}, f, indent=1)
     print("\nwrote", os.path.join(a.out_dir, "biases.json"), "and review.md")

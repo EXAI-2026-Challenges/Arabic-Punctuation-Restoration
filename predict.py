@@ -59,7 +59,10 @@ def main():
         all_lps.append(infer(model, ex, test, tok.pad_token_id, device))
         print(f"{m}: {len(ex)} windows")
         del model; torch.cuda.empty_cache()
-    lps = [np.mean([x[i] for x in all_lps], 0) for i in range(len(test))]
+    w = np.asarray(cal.get("weights", [1.0] * len(a.models)), dtype=np.float32)
+    assert len(w) == len(a.models) and (w >= 0).all() and w.sum() > 0, "invalid ensemble weights"
+    w = w / w.sum()
+    lps = [sum(wi * x[i] for wi, x in zip(w, all_lps)) for i in range(len(test))]
     if a.save_logits:
         np.savez_compressed(a.save_logits, ids=np.array([r["id"] for r in test]),
                             lengths=np.array([len(x) for x in lps]), logp=np.concatenate(lps))

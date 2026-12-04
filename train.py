@@ -1,16 +1,18 @@
 """Fine-tune a pretrained encoder for gap labelling (token classification on each word's last subword).
 
-- passage-level dev split (common.is_dev), the exact competition metric, best checkpoint by dev macro F1
+- passage-level dev split (common.is_dev), the exact competition metric, best checkpoint by bias-tuned dev macro F1
 - long passages -> overlapping windows; at inference each word is read from the window where it is most central
 - class-weighted CE (or focal) so the rare Q / D classes get gradient; final decision thresholds are tuned later
-- fp16 on T4, layer-wise LR decay, wall-clock budget, resumable checkpoints (Colab can disconnect)
+- fp16 on T4, token-budget batches, layer-wise LR decay, wall-clock budget, resumable checkpoints (Colab can disconnect)
 
 usage: python train.py --data_dir DATA --out_dir OUT [--model aubmindlab/bert-large-arabertv02]
 """
 import argparse
+import hashlib
 import json
 import math
 import os
+import pickle
 import random
 import re
 import time
@@ -18,9 +20,11 @@ import time
 import numpy as np
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForTokenClassification, AutoTokenizer
+from transformers import AutoConfig, AutoModelForTokenClassification, AutoTokenizer
 
-from common import IGNORE, LABELS, SCORED, build_window, find_files, load_train, make_windows, score, split, word_subwords
+from calibrate import tune
+from common import (IGNORE, LABELS, SCORED, build_window, find_files, leaked_ids, load_train, make_windows, mask_leaked,
+                    score, split, usable_len, word_subwords)
 
 
 def args():
@@ -32,8 +36,10 @@ def args():
     ap.add_argument("--overlap", type=int, default=128, help="subword overlap between windows")
     ap.add_argument("--edge", type=int, default=32, help="train: ignore labels this close to a cut window edge")
     ap.add_argument("--epochs", type=float, default=3)
-    ap.add_argument("--bs", type=int, default=8)
-    ap.add_argument("--accum", type=int, default=2)
+    ap.add_argument("--bs", type=int, default=16, help="max passages (windows) per forward pass")
+    ap.add_argument("--max_tokens", type=int, default=4096,
+                    help="max padded tokens per forward pass (0 = off); fills batches of short passages up to bs")
+    ap.add_argument("--accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--head_lr", type=float, default=1e-4)
     ap.add_argument("--llrd", type=float, default=0.9, help="layer-wise LR decay (1 = off)")
@@ -43,12 +49,17 @@ def args():
     ap.add_argument("--gamma", type=float, default=2.0)
     ap.add_argument("--cw_power", type=float, default=0.3, help="class weight = (freq_N/freq_c)^power, 0 = unweighted")
     ap.add_argument("--cw_max", type=float, default=5.0)
+    ap.add_argument("--label_smoothing", type=float, default=0.0, help="CE label smoothing (noisy comma labels)")
+    ap.add_argument("--select_on_full_dev", action="store_true",
+                    help="pick the checkpoint on all of dev (default: dev minus passages that share text with train)")
+    ap.add_argument("--cache_dir", default="", help="cache tokenized windows here (e.g. /content/feat_cache)")
     ap.add_argument("--evals_per_epoch", type=int, default=2)
     ap.add_argument("--budget_min", type=float, default=240, help="stop training after this many minutes")
     ap.add_argument("--train_frac", type=float, default=1.0, help="<1 for learning-curve runs")
     ap.add_argument("--grad_ckpt", action="store_true")
     ap.add_argument("--no_resume_ckpt", action="store_true", help="do not write the (large) resumable checkpoint")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--force", action="store_true", help="retrain even if out_dir already holds a finished run")
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--limit", type=int, default=0, help="debug: use only this many passages")
     return ap.parse_args()
@@ -75,17 +86,51 @@ def featurize(rows, tok, max_len, overlap, edge, train):
     return ex
 
 
-def batches(ex, bs, shuffle, rng):
-    """Length-grouped batches (less padding). Deterministic given rng state."""
+def cached_featurize(cache_dir, model_id, rows, tok, max_len, overlap, edge, train):
+    """featurize() with an on-disk cache keyed by model, windowing settings and the exact passage ids, so re-runs,
+    resumes and predict.py skip tokenization (minutes for the 83k test passages)."""
+    if not cache_dir:
+        return featurize(rows, tok, max_len, overlap, edge, train)
+    ids = hashlib.md5("\n".join(r["id"] for r in rows).encode()).hexdigest()
+    key = hashlib.md5(f"{model_id}|{max_len}|{overlap}|{edge}|{train}|{ids}".encode()).hexdigest()[:16]
+    path = os.path.join(cache_dir, f"feat_{key}.pkl")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            print(f"[cache] tokenized windows loaded from {path}")
+            return pickle.load(f)
+    ex = featurize(rows, tok, max_len, overlap, edge, train)
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(path + ".tmp", "wb") as f:
+        pickle.dump(ex, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(path + ".tmp", path)
+    return ex
+
+
+def pack(order, ex, bs, max_tokens):
+    """Cut a length-sorted index list into batches of at most bs examples and at most max_tokens padded tokens."""
+    out, cur, longest = [], [], 0
+    for k in order:
+        n = len(ex[k]["ids"])
+        if cur and (len(cur) == bs or (max_tokens and max(longest, n) * (len(cur) + 1) > max_tokens)):
+            out.append(cur); cur, longest = [], 0
+        cur.append(k); longest = max(longest, n)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def batches(ex, bs, shuffle, rng, max_tokens=0):
+    """Length-grouped batches (less padding), optionally capped by a padded-token budget so short passages share one
+    big forward pass instead of several small accumulated ones. Deterministic given rng state."""
     idx = list(range(len(ex)))
     if shuffle:
         rng.shuffle(idx)
         chunks = [sorted(idx[i : i + bs * 50], key=lambda k: len(ex[k]["ids"])) for i in range(0, len(idx), bs * 50)]
-        out = [c[i : i + bs] for c in chunks for i in range(0, len(c), bs)]
+        out = [b for c in chunks for b in pack(c, ex, bs, max_tokens)]
         rng.shuffle(out)
         return out
     idx.sort(key=lambda k: len(ex[k]["ids"]))
-    return [idx[i : i + bs] for i in range(0, len(idx), bs)]
+    return pack(idx, ex, bs, max_tokens)
 
 
 def collate(ex, b, pad_id, device):
@@ -104,12 +149,12 @@ def collate(ex, b, pad_id, device):
 # ----------------------------------------------------------------------------- inference (shared with predict.py)
 
 @torch.no_grad()
-def infer(model, ex, rows, pad_id, device, bs=32, fp16=True):
+def infer(model, ex, rows, pad_id, device, bs=128, fp16=True, max_tokens=16384):
     """Per passage: (n-1, 5) log-probs. Each word is taken from the window where it is most central."""
     model.eval()
     out = [np.zeros((max(len(r["words"]) - 1, 0), len(LABELS)), dtype=np.float32) for r in rows]
     best = [np.full(len(r["words"]), -1.0) for r in rows]
-    for b in batches(ex, bs, False, None):
+    for b in batches(ex, bs, False, None, max_tokens):
         ids, att, _ = collate(ex, b, pad_id, device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=fp16 and device.type == "cuda"):
             logits = model(input_ids=ids, attention_mask=att).logits
@@ -142,21 +187,22 @@ def save_logits(path, rows, lps):
 # ----------------------------------------------------------------------------- training
 
 def param_groups(model, a):
+    """One group per (lr, weight decay): ~50 groups instead of one per tensor, so the fused optimizer step stays cheap."""
     nl = model.config.num_hidden_layers
-    groups = []
+    groups = {}
     for n, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        m = re.search(r"\.layer\.(\d+)\.", n)
-        if "classifier" in n:
+        m = re.search(r"\.layers?\.(\d+)\.", n)          # BERT/ELECTRA/DeBERTa "layer.N", ModernBERT "layers.N"
+        if "classifier" in n or n.startswith("head."):    # ModernBERT puts a dense "head" before the classifier
             lr = a.head_lr
         elif m:
             lr = a.lr * a.llrd ** (nl - 1 - int(m.group(1)))
         else:                                            # embeddings
             lr = a.lr * a.llrd ** nl
         wd = 0.0 if (n.endswith("bias") or "LayerNorm" in n or "layer_norm" in n) else a.wd
-        groups.append({"params": [p], "lr": lr, "weight_decay": wd})
-    return groups
+        groups.setdefault((lr, wd), {"params": [], "lr": lr, "weight_decay": wd})["params"].append(p)
+    return list(groups.values())
 
 
 def loss_fn(logits, labels, weight, a):
@@ -167,15 +213,28 @@ def loss_fn(logits, labels, weight, a):
     if labels.numel() == 0:
         return logits.sum() * 0
     if a.loss == "ce":
-        return F.cross_entropy(logits, labels, weight=weight)
+        return F.cross_entropy(logits, labels, weight=weight, label_smoothing=a.label_smoothing)
     lp = F.log_softmax(logits, -1)
     lpt = lp.gather(1, labels[:, None]).squeeze(1)
     w = weight[labels]
     return (-(1 - lpt.exp()) ** a.gamma * lpt * w).sum() / w.sum()
 
 
+def finished(out_dir):
+    """A run is finished if it wrote done.json, or (runs from before that marker) if it has its best checkpoint and
+    dev logits and the resumable checkpoint was already removed, which the notebook only does after training."""
+    if os.path.exists(os.path.join(out_dir, "done.json")):
+        return True
+    return (os.path.exists(os.path.join(out_dir, "best", "config.json"))
+            and os.path.exists(os.path.join(out_dir, "dev_logits.npz"))
+            and not os.path.exists(os.path.join(out_dir, "last.pt")))
+
+
 def main():
     a = args()
+    if finished(a.out_dir) and not a.force:
+        print(f"{a.out_dir} is already trained (best/ + dev_logits.npz); skipping. Use --force to retrain.")
+        return
     os.makedirs(a.out_dir, exist_ok=True)
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -192,8 +251,16 @@ def main():
     print(f"train passages {len(tr)}  dev passages {len(dv)}")
 
     tok = AutoTokenizer.from_pretrained(a.model, use_fast=True)
-    tr_ex = featurize(tr, tok, a.max_len, a.overlap, a.edge, train=True)
-    dv_ex = featurize(dv, tok, a.max_len, a.overlap, a.edge, train=False)
+    max_len = usable_len(AutoConfig.from_pretrained(a.model), a.max_len)
+    if max_len != a.max_len:
+        print(f"max_len {a.max_len} -> {max_len} (model position limit)")
+        a.max_len = max_len
+    tr_ex = cached_featurize(a.cache_dir, a.model, tr, tok, a.max_len, a.overlap, a.edge, train=True)
+    dv_ex = cached_featurize(a.cache_dir, a.model, dv, tok, a.max_len, a.overlap, a.edge, train=False)
+    leaked = set() if a.select_on_full_dev else leaked_ids(tr, dv)
+    y_sel = mask_leaked(flat_true(dv), [r["id"] for r in dv], [len(r["words"]) - 1 for r in dv], leaked)
+    print(f"checkpoint selection on {len(dv) - len(leaked)} dev passages"
+          + (f" ({len(leaked)} sharing text with train excluded)" if leaked else ""))
     n_sub = sum(len(e["ids"]) for e in tr_ex)
     print(f"train windows {len(tr_ex)} ({n_sub/1e6:.2f}M subwords)  dev windows {len(dv_ex)}  [{time.time()-t0:.0f}s]")
 
@@ -204,13 +271,16 @@ def main():
     print("class counts", dict(zip(LABELS, freq.astype(int) - 1)), " weights", dict(zip(LABELS, np.round(w, 2))))
 
     model = AutoModelForTokenClassification.from_pretrained(
-        a.model, num_labels=len(LABELS), id2label=dict(enumerate(LABELS)), label2id={c: i for i, c in enumerate(LABELS)})
+        a.model, num_labels=len(LABELS), id2label=dict(enumerate(LABELS)), label2id={c: i for i, c in enumerate(LABELS)},
+        ignore_mismatched_sizes=True)       # a checkpoint that already has a head with another label count gets a fresh one
     if a.grad_ckpt:
         model.gradient_checkpointing_enable()
     model.to(device)
     print(f"params {sum(p.numel() for p in model.parameters())/1e6:.0f}M (limit 600M)")
 
-    steps_per_epoch = math.ceil(math.ceil(len(tr_ex) / a.bs) / a.accum)
+    n_batches = len(batches(tr_ex, a.bs, True, random.Random(0), a.max_tokens))
+    steps_per_epoch = math.ceil(n_batches / a.accum)
+    print(f"{n_batches} batches per epoch ({len(tr_ex) / n_batches:.1f} windows each on average)")
     total = int(steps_per_epoch * a.epochs)
     opt = torch.optim.AdamW(param_groups(model, a), lr=a.lr, fused=device.type == "cuda")
     plan = {"total": total, "warm": max(1, int(a.warmup * total))}   # mutable: shrunk to fit the time budget
@@ -233,10 +303,14 @@ def main():
         json.dump(vars(a) | {"class_weights": w.tolist(), "steps_total": total}, f, indent=1)
 
     def evaluate():
+        """Argmax score for the log, plus the score after per-class bias tuning, which is how every submission
+        decodes. Checkpoints are selected on the tuned score: argmax under-predicts Q / D, so the best argmax
+        checkpoint is not necessarily the best one after calibration."""
         lps = infer(model, dv_ex, dv, tok.pad_token_id, device, fp16=fp16)
-        pred = np.concatenate([lp.argmax(-1) for lp in lps])
-        m, per = score(flat_true(dv), pred)
-        return m, per, lps
+        lp = np.concatenate(lps)
+        m, per = score(y_sel, lp.argmax(-1))
+        _, m_tuned = tune(lp, y_sel, rounds=2)
+        return m, per, m_tuned, lps
 
     def save_resume(end_of_epoch, batch_in_epoch):
         if a.no_resume_ckpt:
@@ -250,7 +324,7 @@ def main():
     model.train()
     stop, t_train, run_loss, nb, step0 = False, time.time(), 0.0, 0, step
     while step < total and not stop:
-        bl = batches(tr_ex, a.bs, True, random.Random(a.seed * 1000 + epoch))
+        bl = batches(tr_ex, a.bs, True, random.Random(a.seed * 1000 + epoch), a.max_tokens)
         for bi, b in enumerate(bl):
             if bi < skip:
                 continue
@@ -259,7 +333,7 @@ def main():
                 logits = model(input_ids=ids, attention_mask=att).logits
             loss = loss_fn(logits, lab, weight, a) / a.accum
             scaler.scale(loss).backward()
-            run_loss += loss.item() * a.accum; nb += 1
+            run_loss += loss.detach() * a.accum; nb += 1        # stays on the GPU: no sync per batch
             if (bi + 1) % a.accum and bi + 1 != len(bl):
                 continue
             scaler.unscale_(opt)
@@ -279,22 +353,23 @@ def main():
                     eval_every = max(1, min(eval_every, (total - step) // 4))
             if step % 50 == 0 or step == 10:
                 eta = (total - step) * (time.time() - t_train) / (step - step0) / 60
-                print(f"step {step}/{total} ep {epoch} loss {run_loss/nb:.4f}  {el:.1f} min elapsed, "
+                print(f"step {step}/{total} ep {epoch} loss {float(run_loss)/nb:.4f}  {el:.1f} min elapsed, "
                       f"ETA {eta:.0f} min (training only)", flush=True)
                 run_loss, nb = 0.0, 0
             last_of_epoch = bi + 1 == len(bl)
             if step % eval_every == 0 or last_of_epoch or step >= total or el > a.budget_min:
-                m, per, lps = evaluate()
-                hist.append({"step": step, "epoch": epoch, "dev_macro": m, **{f"dev_{c}": v for c, v in per.items()},
-                             "minutes": el})
+                m, per, m_tuned, lps = evaluate()
+                hist.append({"step": step, "epoch": epoch, "dev_macro": m, "dev_macro_tuned": m_tuned,
+                             **{f"dev_{c}": v for c, v in per.items()}, "minutes": el})
                 tag = ""
-                if m > best:
-                    best, tag = m, "  <- best"
+                if m_tuned > best:
+                    best, tag = m_tuned, "  <- best"
                     sd = {k: v.half() if v.is_floating_point() else v for k, v in model.state_dict().items()}
                     model.save_pretrained(os.path.join(a.out_dir, "best"), state_dict=sd)   # fp16 on disk: half the Drive space
                     tok.save_pretrained(os.path.join(a.out_dir, "best"))
                     save_logits(os.path.join(a.out_dir, "dev_logits.npz"), dv, lps)
-                print(f"[eval] step {step} dev macro F1 {m:.4f} | " + " ".join(f"{c} {per[c]:.4f}" for c in SCORED) + tag, flush=True)
+                print(f"[eval] step {step} dev macro F1 argmax {m:.4f} tuned {m_tuned:.4f} | "
+                      + " ".join(f"{c} {per[c]:.4f}" for c in SCORED) + tag, flush=True)
                 with open(os.path.join(a.out_dir, "history.json"), "w") as f:
                     json.dump(hist, f, indent=1)
                 save_resume(last_of_epoch, bi + 1)
@@ -305,7 +380,10 @@ def main():
                 break
         if not stop:
             epoch += 1; skip = 0
-    print(f"done. best dev macro F1 (argmax, before calibration) {best:.4f}  total {(time.time()-t0)/60:.1f} min")
+    with open(os.path.join(a.out_dir, "done.json"), "w") as f:
+        json.dump({"best_dev_macro_tuned": best, "steps": step, "minutes": (time.time() - t0) / 60}, f)
+    print(f"done. best dev macro F1 (bias-tuned in-sample, optimistic; calibrate.py gives the honest one) {best:.4f}  "
+          f"total {(time.time()-t0)/60:.1f} min")
 
 
 if __name__ == "__main__":

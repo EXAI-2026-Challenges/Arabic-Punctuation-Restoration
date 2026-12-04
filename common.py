@@ -14,6 +14,7 @@ LABELS = ["N", "P", "C", "Q", "D"]          # model classes, index = class id
 SCORED = ["P", "C", "Q", "D"]               # classes in the macro F1
 L2I = {c: i for i, c in enumerate(LABELS)}
 IGNORE = -100                               # X gaps and the final word
+PARAM_CAP = 600_000_000                     # competition rule: total parameters of everything used to predict
 
 
 # ----------------------------------------------------------------------------- data
@@ -83,6 +84,31 @@ def split(rows, dev_mod=10):
     return tr, dv
 
 
+def shingles(words, k=8):
+    return {" ".join(words[i : i + k]) for i in range(max(1, len(words) - k + 1))}
+
+
+def leaked_ids(train_rows, dev_rows, k=8):
+    """Dev passages sharing any k-word run with the train split. The host deduplicated test against train but our
+    random dev split was not: ~6% of dev passages overlap train (~2% of test), which makes dev optimistic.
+    Scoring on dev minus these passages tracks the leaderboard better."""
+    seen = set()
+    for r in train_rows:
+        seen |= shingles(r["words"], k)
+    return {r["id"] for r in dev_rows if shingles(r["words"], k) & seen}
+
+
+def mask_leaked(y, ids, lengths, leaked):
+    """Copy of the flat dev labels with every gap of a leaked passage set to IGNORE (dropped from tuning and scoring)."""
+    y = y.copy()
+    s = 0
+    for pid, n in zip(ids, lengths):
+        if pid in leaked:
+            y[s : s + n] = IGNORE
+        s += n
+    return y
+
+
 # ----------------------------------------------------------------------------- metric
 
 def counts(y_true, y_pred):
@@ -134,10 +160,32 @@ def model_view(word):
     return _DIAC.sub("", word) or word
 
 
+_PROBE = "وقال الرئيس الروسي إن المفاوضات مستمرة مع الجانب الأوكراني منذ 2022"
+
+
+def needs_space_prefix(tokenizer):
+    """Words are tokenized one by one. WordPiece (BERT, ELECTRA) gives the same pieces as in a sentence, but byte-BPE
+    (ModernBERT) marks word starts with a space, and character models (CANINE) need the space characters themselves:
+    for those, each word must be tokenized as ' ' + word. Decided once per tokenizer by checking which way reproduces
+    the tokenization of a whole sentence."""
+    cached = getattr(tokenizer, "_ap_space_prefix", None)
+    if cached is not None:
+        return cached
+    ws = _PROBE.split()
+    sent = tokenizer(_PROBE, add_special_tokens=False)["input_ids"]
+    alone = [i for w in ws for i in tokenizer(w, add_special_tokens=False)["input_ids"]]
+    spaced = tokenizer(ws[0], add_special_tokens=False)["input_ids"] + \
+        [i for w in ws[1:] for i in tokenizer(" " + w, add_special_tokens=False)["input_ids"]]
+    use = sent != alone and sent == spaced
+    tokenizer._ap_space_prefix = use
+    return use
+
+
 def word_subwords(tokenizer, words, max_word_sub=16):
     """Subword ids per whitespace word. Words that vanish map to [UNK]; very long words are capped
     (keeping the final subword, where the label sits)."""
-    enc = tokenizer([model_view(w) for w in words], add_special_tokens=False)["input_ids"]
+    pre = " " if needs_space_prefix(tokenizer) else ""
+    enc = tokenizer([pre + model_view(w) for w in words], add_special_tokens=False)["input_ids"]
     out = []
     for ids in enc:
         if not ids:
@@ -146,6 +194,26 @@ def word_subwords(tokenizer, words, max_word_sub=16):
             ids = ids[: max_word_sub - 1] + ids[-1:]
         out.append(ids)
     return out
+
+
+def usable_len(config, max_len):
+    """Longest input the model can take. RoBERTa-style models (XLM-R, ...) start position ids at pad_token_id + 1,
+    so they lose pad_token_id + 1 positions; asking for more crashes on long passages only."""
+    limit = config.max_position_embeddings
+    if config.model_type in ("roberta", "xlm-roberta", "camembert", "xlm-roberta-xl"):
+        limit -= (config.pad_token_id or 0) + 1
+    return min(max_len, limit)
+
+
+def count_params(model_id, num_labels=len(LABELS)):
+    """Exact parameter count of the token-classification model we train (encoder + our head), built on the meta
+    device from the config alone: no weights are downloaded."""
+    import torch
+    from transformers import AutoConfig, AutoModelForTokenClassification
+    cfg = AutoConfig.from_pretrained(model_id, num_labels=num_labels)
+    with torch.device("meta"):
+        model = AutoModelForTokenClassification.from_config(cfg)
+    return sum(p.numel() for p in model.parameters())
 
 
 def make_windows(sub_lens, max_content, overlap):

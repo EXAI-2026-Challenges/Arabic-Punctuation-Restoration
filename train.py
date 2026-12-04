@@ -273,6 +273,7 @@ def main():
     model = AutoModelForTokenClassification.from_pretrained(
         a.model, num_labels=len(LABELS), id2label=dict(enumerate(LABELS)), label2id={c: i for i, c in enumerate(LABELS)},
         ignore_mismatched_sizes=True)       # a checkpoint that already has a head with another label count gets a fresh one
+    model.float()   # recent transformers keep the checkpoint dtype (mDeBERTa is stored fp16); AMP needs fp32 master weights
     if a.grad_ckpt:
         model.gradient_checkpointing_enable()
     model.to(device)
